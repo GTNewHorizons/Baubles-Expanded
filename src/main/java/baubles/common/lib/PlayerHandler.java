@@ -5,21 +5,28 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.lang.ref.WeakReference;
 import java.util.HashMap;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import com.google.common.io.Files;
 
 import baubles.common.Baubles;
 import baubles.common.container.InventoryBaubles;
+import net.minecraft.crash.CrashReport;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.nbt.CompressedStreamTools;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.util.ReportedException;
 import net.minecraft.world.World;
 
 public class PlayerHandler {
 
 	private static final HashMap<String, InventoryBaubles> playerBaublesServer = new HashMap<>();
 	private static final HashMap<String, InventoryBaubles> playerBaublesClient = new HashMap<>();
+
+	/// Players whose bauble file failed to migrate through Postea. Neither their main nor their backup file is written.
+	private static final Set<String> failedMigrations = ConcurrentHashMap.newKeySet();
 
 	public static void clearPlayerBaubles(EntityPlayer player) {
         clearPlayerBaubles(player.getCommandSenderName(), player.worldObj.isRemote);
@@ -71,6 +78,7 @@ public class PlayerHandler {
 
     public static void clearServerPlayerBaubles() {
         playerBaublesServer.clear();
+        failedMigrations.clear();
     }
 
     public static void onWorldUnload(World world) {
@@ -100,6 +108,7 @@ public class PlayerHandler {
 
 	public static void loadPlayerBaubles(EntityPlayer player, File mainFile, File backupFile) {
 		if(player != null && !player.worldObj.isRemote) {
+			failedMigrations.remove(player.getCommandSenderName());
 			try {
 				NBTTagCompound data = null;
 				boolean save = false;
@@ -131,13 +140,18 @@ public class PlayerHandler {
 				}
 
 				if(data != null) {
+					migrate(player.getCommandSenderName(), data);
 					InventoryBaubles inventory = new InventoryBaubles(player);
 					inventory.readNBT(data);
+					inventory.savedStamps = PosteaCompat.savedStamps(data);
 					playerBaublesServer.put(player.getCommandSenderName(), inventory);
 					if(save) {
 						savePlayerBaubles(player, mainFile, backupFile);
 					}
 				}
+			} catch(ReportedException migrationException) {
+				failedMigrations.add(player.getCommandSenderName());
+				throw migrationException;
 			} catch(Exception loadException) {
 				Baubles.log.fatal("Error loading baubles inventory");
 				loadException.printStackTrace();
@@ -145,8 +159,19 @@ public class PlayerHandler {
 		}
 	}
 
+	/// Runs a player's bauble root through Postea, turning any failure into a [ReportedException].
+	private static void migrate(String playerName, NBTTagCompound data) {
+		try {
+			PosteaCompat.transform("baubles:" + playerName, data);
+		} catch (ReportedException migrationException) {
+			throw migrationException;
+		} catch (RuntimeException migrationException) {
+			throw new ReportedException(CrashReport.makeCrashReport(migrationException, "Migrating baubles of " + playerName));
+		}
+	}
+
 	public static void savePlayerBaubles(EntityPlayer player, File mainFile, File backupFile) {
-		if(player != null && !player.worldObj.isRemote) {
+		if(player != null && !player.worldObj.isRemote && !failedMigrations.contains(player.getCommandSenderName())) {
 			try {
 				if (mainFile != null && mainFile.exists()) {
 					try {
@@ -161,6 +186,7 @@ public class PlayerHandler {
 						InventoryBaubles inventory = getPlayerBaubles(player);
 						NBTTagCompound data = new NBTTagCompound();
 						inventory.saveNBT(data);
+						PosteaCompat.stamp(data, inventory.savedStamps);
 
 						FileOutputStream fileoutputstream = new FileOutputStream(mainFile);
 						CompressedStreamTools.writeCompressed(data, fileoutputstream);
